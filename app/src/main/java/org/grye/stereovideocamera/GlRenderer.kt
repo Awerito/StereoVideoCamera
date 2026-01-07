@@ -16,14 +16,17 @@ import java.nio.FloatBuffer
 
 /**
  * OpenGL renderer that takes camera frames from SurfaceTextures
- * and renders them side-by-side to output surfaces (preview + encoder).
+ * and renders them to separate output surfaces.
+ *
+ * - Preview: side-by-side view of both cameras
+ * - Encoder0: full frame from camera 0
+ * - Encoder1: full frame from camera 1
  */
 class GlRenderer {
 
     companion object {
         private const val TAG = "GlRenderer"
 
-        // Vertex shader - just passes through position and texture coords
         private const val VERTEX_SHADER = """
             attribute vec4 aPosition;
             attribute vec4 aTexCoord;
@@ -34,7 +37,6 @@ class GlRenderer {
             }
         """
 
-        // Fragment shader for OES textures (camera output)
         private const val FRAGMENT_SHADER_OES = """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
@@ -51,14 +53,14 @@ class GlRenderer {
     private var eglConfig: EGLConfig? = null
 
     private var previewEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
-    private var encoderEglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var encoder0EglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+    private var encoder1EglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
 
     private var program = 0
     private var aPositionLoc = 0
     private var aTexCoordLoc = 0
     private var sTextureLoc = 0
 
-    // Camera textures
     private var textureId0 = 0
     private var textureId1 = 0
     var surfaceTexture0: SurfaceTexture? = null
@@ -69,13 +71,10 @@ class GlRenderer {
     private var viewportWidth = 1920
     private var viewportHeight = 1080
 
-    // Vertex coordinates for full quad
     private val vertexBuffer: FloatBuffer
-    // Texture coordinates (flip Y for camera)
     private val texCoordBuffer: FloatBuffer
 
     init {
-        // Full screen quad vertices
         val vertices = floatArrayOf(
             -1f, -1f,
             1f, -1f,
@@ -88,7 +87,6 @@ class GlRenderer {
             .put(vertices)
         vertexBuffer.position(0)
 
-        // Texture coords (flipped Y for camera)
         val texCoords = floatArrayOf(
             0f, 1f,
             1f, 1f,
@@ -152,7 +150,6 @@ class GlRenderer {
             throw RuntimeException("eglCreateContext failed")
         }
 
-        // Create a small pbuffer to make context current initially
         val pbufferAttribs = intArrayOf(
             EGL14.EGL_WIDTH, 1,
             EGL14.EGL_HEIGHT, 1,
@@ -164,15 +161,20 @@ class GlRenderer {
         Log.d(TAG, "EGL initialized")
     }
 
-    fun createWindowSurface(surface: Surface): EGLSurface {
+    private fun createWindowSurface(surface: Surface): EGLSurface {
         val surfaceAttribs = intArrayOf(EGL14.EGL_NONE)
         return EGL14.eglCreateWindowSurface(eglDisplay, eglConfig, surface, surfaceAttribs, 0)
     }
 
-    fun setOutputSurfaces(previewSurface: Surface, encoderSurface: Surface) {
+    fun setOutputSurfaces(
+        previewSurface: Surface,
+        encoderSurface0: Surface,
+        encoderSurface1: Surface
+    ) {
         previewEglSurface = createWindowSurface(previewSurface)
-        encoderEglSurface = createWindowSurface(encoderSurface)
-        Log.d(TAG, "Output surfaces created")
+        encoder0EglSurface = createWindowSurface(encoderSurface0)
+        encoder1EglSurface = createWindowSurface(encoderSurface1)
+        Log.d(TAG, "Output surfaces created (preview + 2 encoders)")
     }
 
     private fun initShaders() {
@@ -252,22 +254,48 @@ class GlRenderer {
     }
 
     /**
-     * Render both camera textures side-by-side to the given EGL surface.
-     * Left half = camera 0, Right half = camera 1
+     * Render cameras to all output surfaces:
+     * - Preview: side-by-side
+     * - Encoder0: camera 0 full frame
+     * - Encoder1: camera 1 full frame
      */
     fun render() {
-        // Update textures from cameras
         surfaceTexture0?.updateTexImage()
         surfaceTexture1?.updateTexImage()
 
-        // Render to preview
-        renderToSurface(previewEglSurface)
+        // Preview: side-by-side
+        renderPreviewSideBySide()
 
-        // Render to encoder
-        renderToSurface(encoderEglSurface)
+        // Encoder 0: camera 0 only
+        renderSingleCamera(encoder0EglSurface, textureId0)
+
+        // Encoder 1: camera 1 only
+        renderSingleCamera(encoder1EglSurface, textureId1)
     }
 
-    private fun renderToSurface(eglSurface: EGLSurface) {
+    private fun renderPreviewSideBySide() {
+        if (previewEglSurface == EGL14.EGL_NO_SURFACE) return
+
+        EGL14.eglMakeCurrent(eglDisplay, previewEglSurface, previewEglSurface, eglContext)
+
+        GLES20.glViewport(0, 0, viewportWidth, viewportHeight)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        GLES20.glUseProgram(program)
+
+        // Left half: camera 0
+        GLES20.glViewport(0, 0, viewportWidth / 2, viewportHeight)
+        drawTexture(textureId0)
+
+        // Right half: camera 1
+        GLES20.glViewport(viewportWidth / 2, 0, viewportWidth / 2, viewportHeight)
+        drawTexture(textureId1)
+
+        EGL14.eglSwapBuffers(eglDisplay, previewEglSurface)
+    }
+
+    private fun renderSingleCamera(eglSurface: EGLSurface, textureId: Int) {
         if (eglSurface == EGL14.EGL_NO_SURFACE) return
 
         EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
@@ -277,14 +305,7 @@ class GlRenderer {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
         GLES20.glUseProgram(program)
-
-        // Draw left half (camera 0)
-        GLES20.glViewport(0, 0, viewportWidth / 2, viewportHeight)
-        drawTexture(textureId0)
-
-        // Draw right half (camera 1)
-        GLES20.glViewport(viewportWidth / 2, 0, viewportWidth / 2, viewportHeight)
-        drawTexture(textureId1)
+        drawTexture(textureId)
 
         EGL14.eglSwapBuffers(eglDisplay, eglSurface)
     }
@@ -315,9 +336,13 @@ class GlRenderer {
             EGL14.eglDestroySurface(eglDisplay, previewEglSurface)
             previewEglSurface = EGL14.EGL_NO_SURFACE
         }
-        if (encoderEglSurface != EGL14.EGL_NO_SURFACE) {
-            EGL14.eglDestroySurface(eglDisplay, encoderEglSurface)
-            encoderEglSurface = EGL14.EGL_NO_SURFACE
+        if (encoder0EglSurface != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglDestroySurface(eglDisplay, encoder0EglSurface)
+            encoder0EglSurface = EGL14.EGL_NO_SURFACE
+        }
+        if (encoder1EglSurface != EGL14.EGL_NO_SURFACE) {
+            EGL14.eglDestroySurface(eglDisplay, encoder1EglSurface)
+            encoder1EglSurface = EGL14.EGL_NO_SURFACE
         }
 
         if (program != 0) {

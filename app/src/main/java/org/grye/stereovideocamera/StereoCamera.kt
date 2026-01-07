@@ -23,10 +23,11 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * StereoCamera - Uses OpenGL to bypass physical camera multi-surface limitation.
+ * StereoCamera - Records both physical cameras to separate files.
  *
  * Each physical camera outputs to a single SurfaceTexture.
- * OpenGL renders both textures side-by-side to preview + encoder.
+ * OpenGL renders to preview (side-by-side) and two separate encoders.
+ * Recording produces two files: cam0.mp4 and cam1.mp4
  */
 class StereoCamera(private val context: Context) {
 
@@ -63,21 +64,29 @@ class StereoCamera(private val context: Context) {
     private var glThread: HandlerThread? = null
     private var glHandler: Handler? = null
 
-    // MediaCodec encoder
-    private var encoder: MediaCodec? = null
-    private var encoderSurface: Surface? = null
+    // Two MediaCodec encoders
+    private var encoder0: MediaCodec? = null
+    private var encoder1: MediaCodec? = null
+    private var encoderSurface0: Surface? = null
+    private var encoderSurface1: Surface? = null
 
-    // MediaMuxer
-    private var muxer: MediaMuxer? = null
-    private var videoTrackIndex = -1
-    private var muxerStarted = false
-    private var encoderFormat: MediaFormat? = null
+    // Two MediaMuxers
+    private var muxer0: MediaMuxer? = null
+    private var muxer1: MediaMuxer? = null
+    private var videoTrackIndex0 = -1
+    private var videoTrackIndex1 = -1
+    private var muxerStarted0 = false
+    private var muxerStarted1 = false
+    private var encoderFormat0: MediaFormat? = null
+    private var encoderFormat1: MediaFormat? = null
 
     private val isRecording = AtomicBoolean(false)
-    private var currentFile: File? = null
+    private var currentFile0: File? = null
+    private var currentFile1: File? = null
 
-    // Drain thread
-    private var drainThread: Thread? = null
+    // Drain threads
+    private var drainThread0: Thread? = null
+    private var drainThread1: Thread? = null
     private val stopDrain = AtomicBoolean(false)
 
     // Render thread
@@ -164,17 +173,17 @@ class StereoCamera(private val context: Context) {
                     init(previewSize.width, previewSize.height)
                 }
 
-                // Setup encoder
-                if (!setupEncoder()) {
-                    onError?.invoke("Failed to setup encoder")
+                // Setup both encoders
+                if (!setupEncoders()) {
+                    onError?.invoke("Failed to setup encoders")
                     return@post
                 }
 
                 // Set output surfaces for GL renderer
-                glRenderer?.setOutputSurfaces(surface, encoderSurface!!)
+                glRenderer?.setOutputSurfaces(surface, encoderSurface0!!, encoderSurface1!!)
 
-                // Start drain thread
-                startDrainThread()
+                // Start drain threads
+                startDrainThreads()
 
                 // Start render loop
                 startRenderThread()
@@ -190,7 +199,7 @@ class StereoCamera(private val context: Context) {
         }
     }
 
-    private fun setupEncoder(): Boolean {
+    private fun setupEncoders(): Boolean {
         return try {
             val format = MediaFormat.createVideoFormat(
                 MIME_TYPE,
@@ -206,35 +215,57 @@ class StereoCamera(private val context: Context) {
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, I_FRAME_INTERVAL)
             }
 
-            encoder = MediaCodec.createEncoderByType(MIME_TYPE).apply {
+            encoder0 = MediaCodec.createEncoderByType(MIME_TYPE).apply {
                 configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
-                encoderSurface = createInputSurface()
+                encoderSurface0 = createInputSurface()
                 start()
             }
 
-            Log.d(TAG, "Encoder setup complete")
+            encoder1 = MediaCodec.createEncoderByType(MIME_TYPE).apply {
+                configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                encoderSurface1 = createInputSurface()
+                start()
+            }
+
+            Log.d(TAG, "Both encoders setup complete")
             true
         } catch (e: Exception) {
-            Log.e(TAG, "Error setting up encoder: ${e.message}")
+            Log.e(TAG, "Error setting up encoders: ${e.message}")
             e.printStackTrace()
             false
         }
     }
 
-    private fun startDrainThread() {
+    private fun startDrainThreads() {
         stopDrain.set(false)
-        drainThread = Thread {
+
+        drainThread0 = Thread {
             val bufferInfo = MediaCodec.BufferInfo()
             while (!stopDrain.get()) {
                 try {
-                    drainEncoder(bufferInfo)
+                    drainEncoder(0, bufferInfo)
                 } catch (e: Exception) {
-                    Log.e(TAG, "Drain error: ${e.message}")
+                    Log.e(TAG, "Drain0 error: ${e.message}")
                 }
             }
-            Log.d(TAG, "Drain thread stopped")
+            Log.d(TAG, "Drain thread 0 stopped")
         }.apply {
-            name = "EncoderDrain"
+            name = "EncoderDrain0"
+            start()
+        }
+
+        drainThread1 = Thread {
+            val bufferInfo = MediaCodec.BufferInfo()
+            while (!stopDrain.get()) {
+                try {
+                    drainEncoder(1, bufferInfo)
+                } catch (e: Exception) {
+                    Log.e(TAG, "Drain1 error: ${e.message}")
+                }
+            }
+            Log.d(TAG, "Drain thread 1 stopped")
+        }.apply {
+            name = "EncoderDrain1"
             start()
         }
     }
@@ -267,8 +298,9 @@ class StereoCamera(private val context: Context) {
         }
     }
 
-    private fun drainEncoder(bufferInfo: MediaCodec.BufferInfo) {
-        val enc = encoder ?: return
+    private fun drainEncoder(index: Int, bufferInfo: MediaCodec.BufferInfo) {
+        val enc = if (index == 0) encoder0 else encoder1
+        enc ?: return
 
         val outputIndex = enc.dequeueOutputBuffer(bufferInfo, TIMEOUT_US)
 
@@ -277,25 +309,39 @@ class StereoCamera(private val context: Context) {
                 // No output available yet
             }
             outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                encoderFormat = enc.outputFormat
-                Log.d(TAG, "Encoder format received and saved")
+                if (index == 0) {
+                    encoderFormat0 = enc.outputFormat
+                } else {
+                    encoderFormat1 = enc.outputFormat
+                }
+                Log.d(TAG, "Encoder $index format received and saved")
 
+                // If already recording, start muxer now
+                val muxer = if (index == 0) muxer0 else muxer1
+                val muxerStarted = if (index == 0) muxerStarted0 else muxerStarted1
                 if (isRecording.get() && !muxerStarted && muxer != null) {
-                    startMuxer()
+                    startMuxer(index)
                 }
             }
             outputIndex >= 0 -> {
                 val buffer = enc.getOutputBuffer(outputIndex)
 
+                val muxer = if (index == 0) muxer0 else muxer1
+                var muxerStarted = if (index == 0) muxerStarted0 else muxerStarted1
+                val encoderFormat = if (index == 0) encoderFormat0 else encoderFormat1
+
                 if (isRecording.get() && !muxerStarted && muxer != null && encoderFormat != null) {
-                    startMuxer()
+                    startMuxer(index)
+                    muxerStarted = if (index == 0) muxerStarted0 else muxerStarted1
                 }
+
+                val trackIndex = if (index == 0) videoTrackIndex0 else videoTrackIndex1
 
                 if (buffer != null && isRecording.get() && muxerStarted && bufferInfo.size > 0) {
                     if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                         buffer.position(bufferInfo.offset)
                         buffer.limit(bufferInfo.offset + bufferInfo.size)
-                        muxer?.writeSampleData(videoTrackIndex, buffer, bufferInfo)
+                        muxer?.writeSampleData(trackIndex, buffer, bufferInfo)
                     }
                 }
 
@@ -304,14 +350,22 @@ class StereoCamera(private val context: Context) {
         }
     }
 
-    private fun startMuxer() {
-        val format = encoderFormat ?: return
-        val m = muxer ?: return
-
-        videoTrackIndex = m.addTrack(format)
-        m.start()
-        muxerStarted = true
-        Log.d(TAG, "Muxer started with saved format")
+    private fun startMuxer(index: Int) {
+        if (index == 0) {
+            val format = encoderFormat0 ?: return
+            val m = muxer0 ?: return
+            videoTrackIndex0 = m.addTrack(format)
+            m.start()
+            muxerStarted0 = true
+            Log.d(TAG, "Muxer 0 started")
+        } else {
+            val format = encoderFormat1 ?: return
+            val m = muxer1 ?: return
+            videoTrackIndex1 = m.addTrack(format)
+            m.start()
+            muxerStarted1 = true
+            Log.d(TAG, "Muxer 1 started")
+        }
     }
 
     private fun openPhysicalCameras() {
@@ -394,7 +448,6 @@ class StereoCamera(private val context: Context) {
         val surface = Surface(surfaceTexture)
 
         try {
-            // Single surface per physical camera - this should avoid green screen
             val outputConfig = OutputConfiguration(surface)
             val outputConfigs = listOf(outputConfig)
 
@@ -460,18 +513,29 @@ class StereoCamera(private val context: Context) {
 
         val outputDir = context.getExternalFilesDir(null)
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-        currentFile = File(outputDir, "stereo_$timestamp.mp4")
+        currentFile0 = File(outputDir, "stereo_${timestamp}_cam0.mp4")
+        currentFile1 = File(outputDir, "stereo_${timestamp}_cam1.mp4")
 
         return try {
-            muxer = MediaMuxer(
-                currentFile!!.absolutePath,
+            muxer0 = MediaMuxer(
+                currentFile0!!.absolutePath,
                 MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
             )
-            muxerStarted = false
-            videoTrackIndex = -1
+            muxer1 = MediaMuxer(
+                currentFile1!!.absolutePath,
+                MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
+            )
+
+            muxerStarted0 = false
+            muxerStarted1 = false
+            videoTrackIndex0 = -1
+            videoTrackIndex1 = -1
+
             isRecording.set(true)
-            Log.d(TAG, "Recording started")
-            currentFile!!.absolutePath
+            Log.d(TAG, "Recording started: cam0 + cam1")
+
+            // Return directory for user info
+            outputDir?.absolutePath
         } catch (e: Exception) {
             Log.e(TAG, "Error starting recording: ${e.message}")
             null
@@ -485,13 +549,24 @@ class StereoCamera(private val context: Context) {
 
         try {
             Thread.sleep(100)
-            if (muxerStarted) {
-                muxer?.stop()
+
+            if (muxerStarted0) {
+                muxer0?.stop()
             }
-            muxer?.release()
-            muxer = null
-            muxerStarted = false
+            muxer0?.release()
+            muxer0 = null
+            muxerStarted0 = false
+
+            if (muxerStarted1) {
+                muxer1?.stop()
+            }
+            muxer1?.release()
+            muxer1 = null
+            muxerStarted1 = false
+
             Log.d(TAG, "Recording stopped")
+            Log.d(TAG, "File 0: ${currentFile0?.absolutePath}")
+            Log.d(TAG, "File 1: ${currentFile1?.absolutePath}")
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping: ${e.message}")
         }
@@ -507,8 +582,10 @@ class StereoCamera(private val context: Context) {
             stopDrain.set(true)
             stopRender.set(true)
 
-            drainThread?.join(1000)
-            drainThread = null
+            drainThread0?.join(1000)
+            drainThread0 = null
+            drainThread1?.join(1000)
+            drainThread1 = null
 
             renderThread?.join(1000)
             renderThread = null
@@ -525,21 +602,33 @@ class StereoCamera(private val context: Context) {
 
             camerasOpen.set(0)
 
-            encoder?.stop()
-            encoder?.release()
-            encoder = null
-            encoderSurface = null
+            encoder0?.stop()
+            encoder0?.release()
+            encoder0 = null
+            encoderSurface0 = null
+
+            encoder1?.stop()
+            encoder1?.release()
+            encoder1 = null
+            encoderSurface1 = null
 
             glRenderer?.release()
             glRenderer = null
 
-            if (muxerStarted) {
-                muxer?.stop()
+            if (muxerStarted0) {
+                muxer0?.stop()
             }
-            muxer?.release()
-            muxer = null
+            muxer0?.release()
+            muxer0 = null
 
-            currentFile?.let { if (it.exists() && it.length() == 0L) it.delete() }
+            if (muxerStarted1) {
+                muxer1?.stop()
+            }
+            muxer1?.release()
+            muxer1 = null
+
+            currentFile0?.let { if (it.exists() && it.length() == 0L) it.delete() }
+            currentFile1?.let { if (it.exists() && it.length() == 0L) it.delete() }
 
             stopBackgroundThread()
         } catch (e: Exception) {
