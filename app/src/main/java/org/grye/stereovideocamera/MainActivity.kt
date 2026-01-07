@@ -28,12 +28,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private var stereoCamera: StereoCamera? = null
 
-    // Track texture readiness
-    private var texture1Ready = false
-    private var texture2Ready = false
+    private var textureReady = false
     private val previewSize = Size(1920, 1080)
 
-    // Permission request launcher
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { permissions ->
@@ -52,7 +49,6 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
-        // Hide system UI for immersive experience
         window.decorView.systemUiVisibility = (
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                 or View.SYSTEM_UI_FLAG_FULLSCREEN
@@ -63,47 +59,27 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupUI() {
-        // Setup texture listeners
-        binding.textureCamera1.surfaceTextureListener = createTextureListener(1)
-        binding.textureCamera2.surfaceTextureListener = createTextureListener(2)
-
-        // Record button
-        binding.btnRecord.setOnClickListener {
-            toggleRecording()
-        }
-    }
-
-    private fun createTextureListener(cameraNum: Int) = object : TextureView.SurfaceTextureListener {
-        override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
-            Log.d(TAG, "Texture $cameraNum available: ${width}x${height}")
-            surface.setDefaultBufferSize(previewSize.width, previewSize.height)
-
-            when (cameraNum) {
-                1 -> texture1Ready = true
-                2 -> texture2Ready = true
-            }
-
-            // When both textures are ready, start camera
-            if (texture1Ready && texture2Ready) {
+        // Use only textureCamera1 for preview (stereo recording uses 1 preview + 2 recorders)
+        binding.textureCamera1.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+            override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                Log.d(TAG, "Texture available: ${width}x${height}")
+                surface.setDefaultBufferSize(previewSize.width, previewSize.height)
+                textureReady = true
                 checkPermissionsAndStart()
             }
-        }
 
-        override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
-            Log.d(TAG, "Texture $cameraNum size changed: ${width}x${height}")
-        }
+            override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {}
 
-        override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
-            Log.d(TAG, "Texture $cameraNum destroyed")
-            when (cameraNum) {
-                1 -> texture1Ready = false
-                2 -> texture2Ready = false
+            override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                textureReady = false
+                return true
             }
-            return true
+
+            override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {}
         }
 
-        override fun onSurfaceTextureUpdated(surface: SurfaceTexture) {
-            // Called every frame - don't log here
+        binding.btnRecord.setOnClickListener {
+            toggleRecording()
         }
     }
 
@@ -123,8 +99,8 @@ class MainActivity : AppCompatActivity() {
         stereoCamera = StereoCamera(this).apply {
             onCameraReady = { logicalId, physicalIds ->
                 runOnUiThread {
-                    binding.textInfo.text = "Stereo Ready\n$logicalId → ${physicalIds.joinToString(", ")}"
-                    Log.d(TAG, "Camera ready: $logicalId with physical cameras: $physicalIds")
+                    binding.textInfo.text = "Stereo Camera\n${physicalIds[0]} | ${physicalIds[1]}\nReady to record"
+                    Log.d(TAG, "Stereo ready: physical cameras $physicalIds")
                 }
             }
 
@@ -137,29 +113,24 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        // Open camera with both surfaces
-        val surface1 = Surface(binding.textureCamera1.surfaceTexture)
-        val surface2 = Surface(binding.textureCamera2.surfaceTexture)
-
-        stereoCamera?.openCamera(surface1, surface2)
+        val surface = Surface(binding.textureCamera1.surfaceTexture)
+        stereoCamera?.openCamera(surface)
     }
 
     private fun toggleRecording() {
         val camera = stereoCamera ?: return
 
         if (camera.isRecording()) {
-            // Stop recording
             camera.stopRecording()
             binding.textRecording.visibility = View.GONE
             binding.btnRecord.setImageResource(android.R.drawable.ic_media_play)
             Toast.makeText(this, "Recording stopped", Toast.LENGTH_SHORT).show()
         } else {
-            // Start recording
-            val files = camera.startRecording()
-            if (files != null) {
+            val file = camera.startRecording()
+            if (file != null) {
                 binding.textRecording.visibility = View.VISIBLE
                 binding.btnRecord.setImageResource(android.R.drawable.ic_media_pause)
-                Toast.makeText(this, "Recording to:\n${files.first}\n${files.second}", Toast.LENGTH_LONG).show()
+                Toast.makeText(this, "Recording", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "Failed to start recording", Toast.LENGTH_SHORT).show()
             }
@@ -168,8 +139,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        // If textures are already available, restart camera
-        if (texture1Ready && texture2Ready && stereoCamera == null) {
+        if (textureReady && stereoCamera == null) {
             checkPermissionsAndStart()
         }
     }

@@ -8,24 +8,25 @@
     android:background="#000000"
     tools:context=".MainActivity">
 
-    <!-- Camera 1 Preview (Ultra-wide) -->
+    <!-- Stereo Preview (GL renders both cameras side-by-side) -->
     <TextureView
         android:id="@+id/textureCamera1"
         android:layout_width="0dp"
         android:layout_height="0dp"
         app:layout_constraintBottom_toBottomOf="parent"
-        app:layout_constraintEnd_toStartOf="@id/textureCamera2"
+        app:layout_constraintEnd_toEndOf="parent"
         app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
-    <!-- Camera 2 Preview (Main) -->
+    <!-- Unused, kept for binding compatibility -->
     <TextureView
         android:id="@+id/textureCamera2"
         android:layout_width="0dp"
         android:layout_height="0dp"
+        android:visibility="gone"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toEndOf="@id/textureCamera1"
+        app:layout_constraintStart_toStartOf="parent"
         app:layout_constraintTop_toTopOf="parent" />
 
     <!-- Info overlay -->
@@ -65,7 +66,7 @@
         android:layout_margin="8dp"
         android:background="#CC00AA00"
         android:padding="6dp"
-        android:text="BUILD: DualPreview-01"
+        android:text="BUILD: StereoGL-01"
         android:textColor="#FFFFFF"
         android:textSize="10sp"
         android:textStyle="bold"
