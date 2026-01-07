@@ -43,7 +43,7 @@ class StereoCamera(private val context: Context) {
         private const val LOCK_TIMEOUT_MS = 3000L
         private const val MIME_TYPE = "video/avc"
         private const val BIT_RATE = 10_000_000
-        private const val FRAME_RATE = 30
+        private const val FRAME_RATE = 60
         private const val I_FRAME_INTERVAL = 1
         private const val TIMEOUT_US = 10000L
         const val STREAM_PORT_CAM0 = 9556
@@ -309,8 +309,8 @@ class StereoCamera(private val context: Context) {
                     glHandler?.post {
                         glRenderer?.render()
                     }
-                    // ~30fps
-                    Thread.sleep(33)
+                    // ~60fps
+                    Thread.sleep(16)
                 } catch (e: Exception) {
                     Log.e(TAG, "Render error: ${e.message}")
                 }
