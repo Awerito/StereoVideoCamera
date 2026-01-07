@@ -81,6 +81,10 @@ class MainActivity : AppCompatActivity() {
         binding.btnRecord.setOnClickListener {
             toggleRecording()
         }
+
+        binding.btnStream.setOnClickListener {
+            toggleStreaming()
+        }
     }
 
     private fun checkPermissionsAndStart() {
@@ -133,6 +137,25 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Recording", Toast.LENGTH_SHORT).show()
             } else {
                 Toast.makeText(this, "Failed to start recording", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun toggleStreaming() {
+        val camera = stereoCamera ?: return
+
+        if (camera.isStreaming()) {
+            camera.stopStreaming()
+            binding.textStreaming.visibility = View.GONE
+            binding.textInfo.text = "Stereo Camera\nStreaming stopped"
+            Toast.makeText(this, "Streaming stopped", Toast.LENGTH_SHORT).show()
+        } else {
+            if (camera.startStreaming()) {
+                binding.textStreaming.visibility = View.VISIBLE
+                binding.textInfo.text = "Stereo Camera\nWaiting for clients...\nPorts: ${StereoCamera.STREAM_PORT_CAM0}, ${StereoCamera.STREAM_PORT_CAM1}"
+                Toast.makeText(this, "Waiting for clients on ports ${StereoCamera.STREAM_PORT_CAM0}, ${StereoCamera.STREAM_PORT_CAM1}", Toast.LENGTH_LONG).show()
+            } else {
+                Toast.makeText(this, "Failed to start streaming", Toast.LENGTH_SHORT).show()
             }
         }
     }

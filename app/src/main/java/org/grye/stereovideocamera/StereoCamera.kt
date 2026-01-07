@@ -13,7 +13,11 @@ import android.os.HandlerThread
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import android.os.Environment
+import java.io.DataOutputStream
 import java.io.File
+import java.net.ServerSocket
+import java.net.Socket
 import java.text.SimpleDateFormat
 import java.util.*
 import java.util.concurrent.Executors
@@ -23,11 +27,14 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * StereoCamera - Records both physical cameras to separate files.
+ * StereoCamera - Records or streams both physical cameras.
  *
  * Each physical camera outputs to a single SurfaceTexture.
  * OpenGL renders to preview (side-by-side) and two separate encoders.
- * Recording produces two files: cam0.mp4 and cam1.mp4
+ *
+ * Modes:
+ * - Recording: saves to cam0.mp4 and cam1.mp4
+ * - Streaming: sends h264 over TCP (ports 5000, 5001)
  */
 class StereoCamera(private val context: Context) {
 
@@ -39,6 +46,8 @@ class StereoCamera(private val context: Context) {
         private const val FRAME_RATE = 30
         private const val I_FRAME_INTERVAL = 1
         private const val TIMEOUT_US = 10000L
+        const val STREAM_PORT_CAM0 = 9556
+        const val STREAM_PORT_CAM1 = 9557
     }
 
     private var cameraManager: CameraManager =
@@ -83,6 +92,21 @@ class StereoCamera(private val context: Context) {
     private val isRecording = AtomicBoolean(false)
     private var currentFile0: File? = null
     private var currentFile1: File? = null
+
+    // Streaming
+    private val isStreaming = AtomicBoolean(false)
+    private var serverSocket0: ServerSocket? = null
+    private var serverSocket1: ServerSocket? = null
+    private var clientSocket0: Socket? = null
+    private var clientSocket1: Socket? = null
+    private var outputStream0: DataOutputStream? = null
+    private var outputStream1: DataOutputStream? = null
+    private var serverThread: Thread? = null
+    private val clientsConnected = AtomicInteger(0)
+
+    // Saved codec config (SPS/PPS) for streaming
+    private var codecConfig0: ByteArray? = null
+    private var codecConfig1: ByteArray? = null
 
     // Drain threads
     private var drainThread0: Thread? = null
@@ -315,6 +339,22 @@ class StereoCamera(private val context: Context) {
                     encoderFormat1 = enc.outputFormat
                 }
                 Log.d(TAG, "Encoder $index format received and saved")
+            }
+            outputIndex >= 0 && (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0 -> {
+                // Save codec config (SPS/PPS) for streaming
+                val buffer = enc.getOutputBuffer(outputIndex)
+                if (buffer != null && bufferInfo.size > 0) {
+                    val config = ByteArray(bufferInfo.size)
+                    buffer.position(bufferInfo.offset)
+                    buffer.get(config)
+                    if (index == 0) {
+                        codecConfig0 = config
+                    } else {
+                        codecConfig1 = config
+                    }
+                    Log.d(TAG, "Saved codec config for cam$index: ${config.size} bytes")
+                }
+                enc.releaseOutputBuffer(outputIndex, false)
 
                 // If already recording, start muxer now
                 val muxer = if (index == 0) muxer0 else muxer1
@@ -337,11 +377,30 @@ class StereoCamera(private val context: Context) {
 
                 val trackIndex = if (index == 0) videoTrackIndex0 else videoTrackIndex1
 
+                // Write to file if recording
                 if (buffer != null && isRecording.get() && muxerStarted && bufferInfo.size > 0) {
                     if (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                         buffer.position(bufferInfo.offset)
                         buffer.limit(bufferInfo.offset + bufferInfo.size)
                         muxer?.writeSampleData(trackIndex, buffer, bufferInfo)
+                    }
+                }
+
+                // Stream over TCP if streaming (include ALL data, even codec config)
+                if (buffer != null && isStreaming.get() && bufferInfo.size > 0) {
+                    try {
+                        val outStream = if (index == 0) outputStream0 else outputStream1
+                        if (outStream != null) {
+                            val data = ByteArray(bufferInfo.size)
+                            buffer.position(bufferInfo.offset)
+                            buffer.get(data)
+                            synchronized(outStream) {
+                                outStream.writeInt(data.size)
+                                outStream.write(data)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Stream write error cam$index: ${e.message}")
                     }
                 }
 
@@ -511,7 +570,13 @@ class StereoCamera(private val context: Context) {
     fun startRecording(): String? {
         if (isRecording.get()) return null
 
-        val outputDir = context.getExternalFilesDir(null)
+        // Save to DCIM/StereoCamera for gallery visibility
+        val dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
+        val outputDir = File(dcim, "StereoCamera")
+        if (!outputDir.exists()) {
+            outputDir.mkdirs()
+        }
+
         val timestamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
         currentFile0 = File(outputDir, "stereo_${timestamp}_cam0.mp4")
         currentFile1 = File(outputDir, "stereo_${timestamp}_cam1.mp4")
@@ -574,11 +639,115 @@ class StereoCamera(private val context: Context) {
 
     fun isRecording() = isRecording.get()
 
+    fun startStreaming(): Boolean {
+        if (isStreaming.get()) return false
+
+        try {
+            serverSocket0 = ServerSocket(STREAM_PORT_CAM0)
+            serverSocket1 = ServerSocket(STREAM_PORT_CAM1)
+
+            Log.d(TAG, "Waiting for clients on ports $STREAM_PORT_CAM0, $STREAM_PORT_CAM1")
+
+            serverThread = Thread {
+                try {
+                    // Accept cam0 client
+                    Thread {
+                        try {
+                            clientSocket0 = serverSocket0?.accept()
+                            outputStream0 = DataOutputStream(clientSocket0?.getOutputStream())
+                            Log.d(TAG, "Cam0 client connected")
+
+                            // Send codec config first
+                            codecConfig0?.let { config ->
+                                outputStream0?.writeInt(config.size)
+                                outputStream0?.write(config)
+                                Log.d(TAG, "Sent codec config to cam0: ${config.size} bytes")
+                            }
+
+                            val count = clientsConnected.incrementAndGet()
+                            if (count == 2) {
+                                isStreaming.set(true)
+                                Log.d(TAG, "Both clients connected, streaming started")
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Cam0 accept error: ${e.message}")
+                        }
+                    }.start()
+
+                    // Accept cam1 client
+                    Thread {
+                        try {
+                            clientSocket1 = serverSocket1?.accept()
+                            outputStream1 = DataOutputStream(clientSocket1?.getOutputStream())
+                            Log.d(TAG, "Cam1 client connected")
+
+                            // Send codec config first
+                            codecConfig1?.let { config ->
+                                outputStream1?.writeInt(config.size)
+                                outputStream1?.write(config)
+                                Log.d(TAG, "Sent codec config to cam1: ${config.size} bytes")
+                            }
+
+                            val count = clientsConnected.incrementAndGet()
+                            if (count == 2) {
+                                isStreaming.set(true)
+                                Log.d(TAG, "Both clients connected, streaming started")
+                            }
+                        } catch (e: Exception) {
+                            Log.e(TAG, "Cam1 accept error: ${e.message}")
+                        }
+                    }.start()
+
+                } catch (e: Exception) {
+                    Log.e(TAG, "Server thread error: ${e.message}")
+                }
+            }.apply {
+                name = "StreamServer"
+                start()
+            }
+
+            return true
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to start streaming: ${e.message}")
+            return false
+        }
+    }
+
+    fun stopStreaming() {
+        isStreaming.set(false)
+        clientsConnected.set(0)
+
+        try {
+            outputStream0?.close()
+            outputStream1?.close()
+            clientSocket0?.close()
+            clientSocket1?.close()
+            serverSocket0?.close()
+            serverSocket1?.close()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error closing streams: ${e.message}")
+        }
+
+        outputStream0 = null
+        outputStream1 = null
+        clientSocket0 = null
+        clientSocket1 = null
+        serverSocket0 = null
+        serverSocket1 = null
+
+        Log.d(TAG, "Streaming stopped")
+    }
+
+    fun isStreaming() = isStreaming.get()
+
+    var onStreamingReady: (() -> Unit)? = null
+
     fun close() {
         try {
             cameraLock.acquire()
 
             isRecording.set(false)
+            stopStreaming()
             stopDrain.set(true)
             stopRender.set(true)
 

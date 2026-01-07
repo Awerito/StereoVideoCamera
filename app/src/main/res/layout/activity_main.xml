@@ -66,25 +66,57 @@
         android:layout_margin="8dp"
         android:background="#CC00AA00"
         android:padding="6dp"
-        android:text="BUILD: StereoGL-02"
+        android:text="BUILD: StereoGL-04"
         android:textColor="#FFFFFF"
         android:textSize="10sp"
         android:textStyle="bold"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent" />
 
+    <!-- Streaming indicator -->
+    <TextView
+        android:id="@+id/textStreaming"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_margin="16dp"
+        android:background="#CC0066CC"
+        android:padding="8dp"
+        android:text="● STREAM"
+        android:textColor="#FFFFFF"
+        android:textSize="14sp"
+        android:visibility="gone"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/textRecording" />
+
+    <!-- Stream button -->
+    <com.google.android.material.floatingactionbutton.FloatingActionButton
+        android:id="@+id/btnStream"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_marginEnd="16dp"
+        android:layout_marginBottom="24dp"
+        android:contentDescription="Stream"
+        android:src="@android:drawable/ic_menu_share"
+        app:backgroundTint="#0066CC"
+        app:layout_constraintBottom_toBottomOf="parent"
+        app:layout_constraintEnd_toStartOf="@id/btnRecord"
+        app:layout_constraintHorizontal_chainStyle="packed"
+        app:layout_constraintStart_toStartOf="parent"
+        app:tint="#FFFFFF" />
+
     <!-- Record button -->
     <com.google.android.material.floatingactionbutton.FloatingActionButton
         android:id="@+id/btnRecord"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:layout_margin="24dp"
+        android:layout_marginStart="16dp"
+        android:layout_marginBottom="24dp"
         android:contentDescription="Record"
         android:src="@android:drawable/ic_media_play"
         app:backgroundTint="#FF0000"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintStart_toEndOf="@id/btnStream"
         app:tint="#FFFFFF" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>
